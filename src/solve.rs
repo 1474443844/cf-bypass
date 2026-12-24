@@ -1,77 +1,55 @@
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use chromiumoxide::browser::{Browser, BrowserConfig};
-use chromiumoxide::cdp::browser_protocol::browser::{
-    Bounds, GetWindowForTargetParams, SetWindowBoundsParams, WindowState,
-};
-use chromiumoxide::cdp::browser_protocol::fetch::{
-    ContinueRequestParams, EnableParams, EventRequestPaused, FulfillRequestParams, HeaderEntry,
-    RequestPattern, RequestStage,
-};
-use chromiumoxide::cdp::browser_protocol::input::{
-    DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
-};
-use chromiumoxide::cdp::browser_protocol::network::{
-    ClearBrowserCacheParams, ClearBrowserCookiesParams, ResourceType,
-};
-use chromiumoxide::page::Page;
-use futures::StreamExt;
-use serde::Deserialize;
+use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::bridge::resolver_rule;
+use crate::cdp::{event_method, string_at, Cdp};
 use crate::task::{Task, TaskStore};
 
 const WORKERS: usize = 2;
 const TASK_TIMEOUT: Duration = Duration::from_secs(90);
 const SOLVE_BUDGET: Duration = Duration::from_secs(45);
+const DEVTOOLS_READY: Duration = Duration::from_secs(20);
 const MAX_ATTEMPTS: u32 = 2;
 const POLL: Duration = Duration::from_millis(250);
-const MIN_WIDTH: f64 = 200.0;
-const MIN_HEIGHT: f64 = 40.0;
 const CLICK_WAIT: Duration = Duration::from_secs(8);
 const WIN_W: u32 = 1280;
 const WIN_H: u32 = 800;
+// 挂件放在桩页面的固定位置，点击坐标不用再靠 Runtime.evaluate 测量。
+const BOX_LEFT: f64 = 20.0;
+const BOX_TOP: f64 = 20.0;
+const BOX_HEIGHT: f64 = 65.0;
+const TITLE_PREFIX: &str = "ts:";
 
+// 状态和 token 都写进 document.title，由 browser 连接上的 Target.getTargetInfo 读取，
+// 整个求解过程不在页面里执行任何 CDP 脚本，也不开启 Runtime 域。
 const TURNSTILE_HTML: &str = r##"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Turnstile</title>
+    <title>ts:loading</title>
     <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onTurnstileLoad" async defer></script>
 </head>
 <body>
-    <form id="myForm"><div id="box" style="width:300px;height:65px"></div></form>
+    <form id="myForm"><div id="box" style="position:absolute;left:20px;top:20px;width:300px;height:65px"></div></form>
     <script>
-        window.__ts = { phase: "loading", token: "", x: 0, y: 0, width: 0, height: 0, clickedAt: 0 };
-        function measure() {
-            const el = document.getElementById("box");
-            if (!el) return;
-            const r = el.getBoundingClientRect();
-            window.__ts.x = r.left;
-            window.__ts.y = r.top;
-            window.__ts.width = r.width;
-            window.__ts.height = r.height;
-        }
         window.onTurnstileLoad = function () {
             turnstile.render("#box", {
                 {options}
                 callback: function (token) {
-                    window.__ts.phase = "token";
-                    window.__ts.token = token || "";
-                    measure();
+                    document.title = "ts:token:" + (token || "");
                 },
                 "error-callback": function () {
-                    window.__ts.phase = "error";
-                    measure();
+                    document.title = "ts:error";
                 },
                 "before-interactive-callback": function () {
-                    window.__ts.phase = "interactive";
-                    measure();
+                    document.title = "ts:interactive";
                 }
             });
         };
@@ -79,31 +57,28 @@ const TURNSTILE_HTML: &str = r##"<!DOCTYPE html>
 </body>
 </html>"##;
 
-const PROBE_JS: &str = r#"(() => {
-    if (window.__ts) {
-        const el = document.getElementById("box");
-        if (el) {
-            const r = el.getBoundingClientRect();
-            window.__ts.x = r.left;
-            window.__ts.y = r.top;
-            window.__ts.width = r.width;
-            window.__ts.height = r.height;
-        }
-        return window.__ts;
-    }
-    return { phase: "loading", token: "", x: 0, y: 0, width: 0, height: 0, clickedAt: 0 };
-})()"#;
+#[derive(Debug, PartialEq, Eq)]
+enum Phase {
+    Loading,
+    Interactive,
+    Error,
+    Token(String),
+}
 
-#[derive(Debug, Deserialize)]
-struct Snap {
-    phase: String,
-    token: String,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    #[serde(rename = "clickedAt")]
-    clicked_at: i64,
+fn parse_title(title: &str) -> Phase {
+    let Some(state) = title.strip_prefix(TITLE_PREFIX) else {
+        return Phase::Loading;
+    };
+    if let Some(token) = state.strip_prefix("token:") {
+        if !token.is_empty() {
+            return Phase::Token(token.to_string());
+        }
+    }
+    match state {
+        "interactive" => Phase::Interactive,
+        "error" => Phase::Error,
+        _ => Phase::Loading,
+    }
 }
 
 pub struct Workers {
@@ -204,15 +179,15 @@ pub async fn spawn_workers(
             std::process::exit(1);
         }
     };
-    let mut txs = Vec::with_capacity(WORKERS);
-    let mut pids = Vec::with_capacity(WORKERS);
+    let mut txs = Vec::new();
+    let mut pids = Vec::new();
     for id in 1..=WORKERS {
         let (tx, rx) = mpsc::channel(8);
         match launch(id, bridge_port, &spki, &display.name).await {
-            Ok((browser, pid)) => {
+            Ok(chrome) => {
                 txs.push(tx);
-                pids.push(pid);
-                let shared = Arc::new(Mutex::new(browser));
+                pids.push(chrome.pid);
+                let shared = Arc::new(Mutex::new(chrome));
                 let store = store.clone();
                 tokio::spawn(async move {
                     run_tasks(id, rx, shared, store).await;
@@ -236,47 +211,102 @@ pub async fn spawn_workers(
     }
 }
 
-async fn launch(
-    id: usize,
-    bridge_port: u16,
-    spki: &str,
-    display: &str,
-) -> Result<(Browser, u32), String> {
+struct Chrome {
+    pid: u32,
+    port: u16,
+    browser: Cdp,
+    _process: std::process::Child,
+}
+
+async fn launch(id: usize, bridge_port: u16, spki: &str, display: &str) -> Result<Chrome, String> {
     let profile = profile_dir(id)?;
     std::fs::create_dir_all(&profile).map_err(|err| format!("profile dir: {err}"))?;
-    let (mut browser, mut handler) =
-        Browser::launch(browser_config(&profile, bridge_port, spki, display)?)
-            .await
-            .map_err(|err| format!("launch chrome: {err}"))?;
-    let pid = browser
-        .get_mut_child()
-        .and_then(|child| child.inner.id())
-        .ok_or("chrome pid missing")?;
-    let _ = unsafe { libc::setpgid(pid as i32, pid as i32) };
-    tokio::spawn(async move {
-        while let Some(event) = handler.next().await {
-            if event.is_err() {
-                break;
+    let active_port = profile.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&active_port);
+    let process = std::process::Command::new(chrome_executable()?)
+        .args(chrome_args(&profile, bridge_port, spki))
+        .env("DISPLAY", display)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|err| format!("launch chrome: {err}"))?;
+    let pid = process.id();
+    let (port, path) = match devtools_endpoint(&active_port).await {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+            }
+            return Err(err);
+        }
+    };
+    let (browser, _events) = Cdp::connect(&format!("ws://127.0.0.1:{port}{path}")).await?;
+    eprintln!("[worker {id}] chrome ready ({})", profile.display());
+    Ok(Chrome {
+        pid,
+        port,
+        browser,
+        _process: process,
+    })
+}
+
+/// `--remote-debugging-port=0` 让 Chrome 自己挑端口，并把端口和 browser websocket
+/// 路径写进 profile 目录下的 DevToolsActivePort。
+async fn devtools_endpoint(file: &Path) -> Result<(u16, String), String> {
+    let deadline = Instant::now() + DEVTOOLS_READY;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            let mut lines = text.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                if let Ok(port) = port.trim().parse::<u16>() {
+                    return Ok((port, path.trim().to_string()));
+                }
             }
         }
-    });
-    shrink(&browser).await.ok();
-    eprintln!("[worker {id}] chrome ready ({})", profile.display());
-    Ok((browser, pid))
+        if Instant::now() > deadline {
+            return Err("chrome devtools did not start".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn chrome_executable() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("CHROME") {
+        return Ok(PathBuf::from(path));
+    }
+    let names = [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "chrome",
+    ];
+    let dirs = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&dirs) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("chrome not found; set CHROME".into())
 }
 
 async fn run_tasks(
     id: usize,
     mut tasks: mpsc::Receiver<Arc<Task>>,
-    browser: Arc<Mutex<Browser>>,
+    chrome: Arc<Mutex<Chrome>>,
     store: TaskStore,
 ) {
     while let Some(task) = tasks.recv().await {
         store.mark_running(&task.id);
         eprintln!("[worker {id}] task {} url={}", task.id, task.url);
         let result = {
-            let browser = browser.lock().await;
-            tokio::time::timeout(TASK_TIMEOUT, solve(&browser, &task)).await
+            let chrome = chrome.lock().await;
+            tokio::time::timeout(TASK_TIMEOUT, solve(&chrome, &task)).await
         };
         match result {
             Ok(Ok(token)) => {
@@ -295,70 +325,38 @@ async fn run_tasks(
     }
 }
 
-fn browser_config(
-    profile: &PathBuf,
-    bridge_port: u16,
-    spki: &str,
-    display: &str,
-) -> Result<BrowserConfig, String> {
-    BrowserConfig::builder()
-        .with_head()
-        .no_sandbox()
-        .window_size(WIN_W, WIN_H)
-        .viewport(None)
-        .respect_https_errors()
-        // chromiumoxide 控制的页面里 navigator.webdriver 会变成 true。
-        .hide()
-        .user_data_dir(profile)
-        .env("DISPLAY", display)
-        // chromiumoxide 的默认参数带 `--enable-automation`，这里改成显式的最小参数集。
-        .disable_default_args()
-        .arg("--allow-pre-commit-input")
-        .arg("--disable-background-networking")
-        .arg("--disable-background-timer-throttling")
-        .arg("--disable-backgrounding-occluded-windows")
-        .arg("--disable-breakpad")
-        .arg("--disable-dev-shm-usage")
-        .arg("--disable-hang-monitor")
-        .arg("--disable-popup-blocking")
-        .arg("--disable-prompt-on-repost")
-        .arg("--disable-renderer-backgrounding")
-        .arg("--disable-sync")
-        .arg("--force-color-profile=srgb")
-        .arg("--metrics-recording-only")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--password-store=basic")
-        .arg("--use-mock-keychain")
-        .arg("--ozone-platform=x11")
-        .arg(format!(
-            "--host-resolver-rules={}",
-            resolver_rule(bridge_port)
-        ))
-        .arg(format!("--ignore-certificate-errors-spki-list={spki}"))
+fn chrome_args(profile: &Path, bridge_port: u16, spki: &str) -> Vec<String> {
+    vec![
+        "--remote-debugging-port=0".into(),
+        format!("--user-data-dir={}", profile.display()),
+        "--no-sandbox".into(),
+        format!("--window-size={WIN_W},{WIN_H}"),
+        "--window-position=0,0".into(),
+        "--disable-blink-features=AutomationControlled".into(),
+        "--allow-pre-commit-input".into(),
+        "--disable-background-networking".into(),
+        "--disable-background-timer-throttling".into(),
+        "--disable-backgrounding-occluded-windows".into(),
+        "--disable-breakpad".into(),
+        "--disable-dev-shm-usage".into(),
+        "--disable-hang-monitor".into(),
+        "--disable-popup-blocking".into(),
+        "--disable-prompt-on-repost".into(),
+        "--disable-renderer-backgrounding".into(),
+        "--disable-sync".into(),
+        "--force-color-profile=srgb".into(),
+        "--metrics-recording-only".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--password-store=basic".into(),
+        "--use-mock-keychain".into(),
+        "--ozone-platform=x11".into(),
+        format!("--host-resolver-rules={}", resolver_rule(bridge_port)),
+        format!("--ignore-certificate-errors-spki-list={spki}"),
         // 公共源页面访问解析到 127.0.0.1 的挑战域名时，Chrome 142+ 的 LNA 权限门会挂起请求。
-        .arg("--disable-features=LocalNetworkAccessChecks")
-        .build()
-        .map_err(|err| format!("browser config: {err}"))
-}
-
-async fn shrink(browser: &Browser) -> Result<(), String> {
-    let info = browser
-        .execute(GetWindowForTargetParams::default())
-        .await
-        .map_err(|err| format!("window: {err}"))?;
-    let bounds = Bounds::builder()
-        .left(0)
-        .top(0)
-        .width(WIN_W as i64)
-        .height(WIN_H as i64)
-        .window_state(WindowState::Normal)
-        .build();
-    browser
-        .execute(SetWindowBoundsParams::new(info.window_id, bounds))
-        .await
-        .map_err(|err| format!("resize: {err}"))?;
-    Ok(())
+        "--disable-features=LocalNetworkAccessChecks".into(),
+        "about:blank".into(),
+    ]
 }
 
 fn turnstile_html(sitekey: &str, action: Option<&str>, cdata: Option<&str>) -> String {
@@ -412,170 +410,165 @@ fn same_document(target: &str, request: &str) -> bool {
     normalize_route_url(target) == normalize_route_url(request)
 }
 
-async fn solve(browser: &Browser, task: &Task) -> Result<String, String> {
-    let page = browser
-        .new_page("about:blank")
-        .await
-        .map_err(|err| format!("new page: {err}"))?;
+async fn solve(chrome: &Chrome, task: &Task) -> Result<String, String> {
+    let created = chrome
+        .browser
+        .call("Target.createTarget", json!({ "url": "about:blank" }))
+        .await?;
+    let target_id = string_at(&created, "targetId").ok_or("createTarget: no targetId")?;
+    let result = solve_in_target(chrome, &target_id, task).await;
+    let _ = chrome
+        .browser
+        .call("Target.closeTarget", json!({ "targetId": target_id }))
+        .await;
+    result
+}
+
+async fn solve_in_target(chrome: &Chrome, target_id: &str, task: &Task) -> Result<String, String> {
+    let url = format!("ws://127.0.0.1:{}/devtools/page/{target_id}", chrome.port);
+    let (page, mut events) = Cdp::connect(&url).await?;
+    let page = Arc::new(page);
+
     let html = turnstile_html(&task.sitekey, task.action.as_deref(), task.cdata.as_deref());
-    let page_for_intercept = page.clone();
+    let intercept_page = Arc::clone(&page);
     let target = task.url.clone();
-    let mut paused = page
-        .event_listener::<EventRequestPaused>()
-        .await
-        .map_err(|err| format!("listen fetch: {err}"))?;
     let intercept = tokio::spawn(async move {
-        while let Some(event) = paused.next().await {
-            if let Err(err) = fulfill(&page_for_intercept, &event, &target, &html).await {
+        while let Some(event) = events.recv().await {
+            if event_method(&event) != "Fetch.requestPaused" {
+                continue;
+            }
+            if let Err(err) = fulfill(&intercept_page, &event, &target, &html).await {
                 eprintln!("[intercept] error: {err}");
             }
         }
     });
 
-    if clean_state_enabled() {
-        page.execute(ClearBrowserCookiesParams::default())
-            .await
-            .map_err(|err| format!("clear cookies: {err}"))?;
-        page.execute(ClearBrowserCacheParams::default())
-            .await
-            .map_err(|err| format!("clear cache: {err}"))?;
-    }
-    let pattern = RequestPattern::builder()
-        .url_pattern(host_pattern(&task.url))
-        .resource_type(ResourceType::Document)
-        .request_stage(RequestStage::Request)
-        .build();
-    page.execute(EnableParams::builder().pattern(pattern).build())
-        .await
-        .map_err(|err| format!("intercept: {err}"))?;
-
-    let navigated = page
-        .execute(chromiumoxide::cdp::browser_protocol::page::NavigateParams::new(task.url.clone()))
-        .await
-        .map_err(|err| format!("navigate: {err}"))?;
-    if let Some(err) = navigated.error_text.as_deref() {
-        return Err(format!("navigate: {err}"));
-    }
-
-    let token = poll_token(&page).await;
+    let result = drive(chrome, &page, target_id, task).await;
     intercept.abort();
-    let _ = page.close().await;
-    token
+    result
 }
 
-async fn fulfill(
-    page: &Page,
-    event: &EventRequestPaused,
-    target: &str,
-    html: &str,
-) -> Result<(), String> {
-    if event.resource_type == ResourceType::Document && same_document(target, &event.request.url) {
-        let body = base64::engine::general_purpose::STANDARD.encode(html);
-        let params = FulfillRequestParams::builder()
-            .request_id(event.request_id.clone())
-            .response_code(200)
-            .response_header(HeaderEntry::new("content-type", "text/html; charset=utf-8"))
-            .body(body)
-            .build()?;
-        page.execute(params)
-            .await
-            .map_err(|err| format!("fulfill: {err}"))?;
-        return Ok(());
+async fn drive(
+    chrome: &Chrome,
+    page: &Cdp,
+    target_id: &str,
+    task: &Task,
+) -> Result<String, String> {
+    if clean_state_enabled() {
+        page.call("Network.clearBrowserCookies", json!({})).await?;
+        page.call("Network.clearBrowserCache", json!({})).await?;
     }
-    page.execute(ContinueRequestParams::new(event.request_id.clone()))
-        .await
-        .map_err(|err| format!("continue: {err}"))?;
+    page.call(
+        "Fetch.enable",
+        json!({
+            "patterns": [{
+                "urlPattern": host_pattern(&task.url),
+                "resourceType": "Document",
+                "requestStage": "Request",
+            }]
+        }),
+    )
+    .await?;
+    let _ = page.call("Page.bringToFront", json!({})).await;
+    navigate(page, &task.url).await?;
+    poll_token(chrome, page, target_id, &task.url).await
+}
+
+async fn navigate(page: &Cdp, url: &str) -> Result<(), String> {
+    let navigated = page.call("Page.navigate", json!({ "url": url })).await?;
+    if let Some(err) = string_at(&navigated, "errorText").filter(|err| !err.is_empty()) {
+        return Err(format!("navigate: {err}"));
+    }
     Ok(())
 }
 
-async fn poll_token(page: &Page) -> Result<String, String> {
+async fn fulfill(page: &Cdp, event: &Value, target: &str, html: &str) -> Result<(), String> {
+    let request_id = string_at(event, "params.requestId").ok_or("requestPaused: no requestId")?;
+    let resource = string_at(event, "params.resourceType").unwrap_or_default();
+    let url = string_at(event, "params.request.url").unwrap_or_default();
+    if resource == "Document" && same_document(target, &url) {
+        let body = base64::engine::general_purpose::STANDARD.encode(html);
+        page.call(
+            "Fetch.fulfillRequest",
+            json!({
+                "requestId": request_id,
+                "responseCode": 200,
+                "responseHeaders": [{ "name": "content-type", "value": "text/html; charset=utf-8" }],
+                "body": body,
+            }),
+        )
+        .await?;
+        return Ok(());
+    }
+    page.call("Fetch.continueRequest", json!({ "requestId": request_id }))
+        .await?;
+    Ok(())
+}
+
+async fn page_title(chrome: &Chrome, target_id: &str) -> Result<String, String> {
+    let info = chrome
+        .browser
+        .call("Target.getTargetInfo", json!({ "targetId": target_id }))
+        .await?;
+    Ok(string_at(&info, "targetInfo.title").unwrap_or_default())
+}
+
+async fn poll_token(
+    chrome: &Chrome,
+    page: &Cdp,
+    target_id: &str,
+    url: &str,
+) -> Result<String, String> {
     let deadline = Instant::now() + SOLVE_BUDGET;
-    let mut clicked = false;
+    let mut clicked_at: Option<Instant> = None;
     let mut attempts = 0u32;
-    loop {
-        if Instant::now() > deadline {
-            break;
-        }
-        let snap: Snap = page
-            .evaluate(PROBE_JS)
-            .await
-            .map_err(|err| format!("probe: {err}"))?
-            .into_value()
-            .map_err(|err| format!("probe json: {err}"))?;
-        if snap.phase == "token" && !snap.token.is_empty() {
-            eprintln!(
-                "[turnstile] ok prefix {}",
-                &snap.token[..snap.token.len().min(20)]
-            );
-            return Ok(snap.token);
+    while Instant::now() < deadline {
+        let phase = parse_title(&page_title(chrome, target_id).await?);
+        if let Phase::Token(token) = phase {
+            eprintln!("[turnstile] ok prefix {}", &token[..token.len().min(20)]);
+            return Ok(token);
         }
 
         // Managed challenges call `callback` on their own. `before-interactive-callback`
         // is the only signal that a checkbox is waiting, so the click never lands on the spinner.
-        let ready =
-            snap.phase == "interactive" && snap.width >= MIN_WIDTH && snap.height >= MIN_HEIGHT;
-        if ready && !clicked && attempts < MAX_ATTEMPTS {
+        if phase == Phase::Interactive && clicked_at.is_none() && attempts < MAX_ATTEMPTS {
             attempts += 1;
-            let x = snap.x + 30.0;
-            let y = snap.y + snap.height / 2.0;
+            let x = BOX_LEFT + 30.0;
+            let y = BOX_TOP + BOX_HEIGHT / 2.0;
             eprintln!("[turnstile] interactive click {attempts} ({x:.0}, {y:.0})");
             click(page, x, y).await?;
-            let _ = page.evaluate("window.__ts.clickedAt = Date.now()").await;
-            clicked = true;
+            clicked_at = Some(Instant::now());
         }
 
-        let mut wait = POLL;
-        let since_click = if snap.clicked_at > 0 {
-            (chrono_now_ms() - snap.clicked_at).max(0)
-        } else {
-            0
-        };
-        if clicked && since_click >= CLICK_WAIT.as_millis() as i64 && attempts < MAX_ATTEMPTS {
-            eprintln!("[turnstile] reset attempt {}", attempts + 1);
-            let _ = page
-                .evaluate("try { if (window.turnstile) turnstile.reset('#box'); } catch (e) {}")
-                .await;
-            let _ = page
-                .evaluate("window.__ts.phase = 'loading'; window.__ts.clickedAt = 0")
-                .await;
-            clicked = false;
-            wait = Duration::from_millis(500);
+        let stale = clicked_at.is_some_and(|at| at.elapsed() >= CLICK_WAIT);
+        if (stale || phase == Phase::Error) && attempts < MAX_ATTEMPTS {
+            eprintln!("[turnstile] reload attempt {}", attempts + 1);
+            if phase == Phase::Error {
+                attempts += 1;
+            }
+            navigate(page, url).await?;
+            clicked_at = None;
         }
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(POLL).await;
     }
     Err(format!(
-        "turnstile: no token within {SOLVE_BUDGET:?} ({attempts} clicks)"
+        "turnstile: no token within {SOLVE_BUDGET:?} ({attempts} attempts)"
     ))
 }
 
-fn chrono_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-async fn click(page: &Page, x: f64, y: f64) -> Result<(), String> {
-    for kind in [
-        DispatchMouseEventType::MouseMoved,
-        DispatchMouseEventType::MousePressed,
-        DispatchMouseEventType::MouseReleased,
-    ] {
-        let params = DispatchMouseEventParams::builder()
-            .r#type(kind)
-            .x(x)
-            .y(y)
-            .button(MouseButton::Left)
-            .click_count(1)
-            .build()
-            .map_err(|err| format!("mouse: {err}"))?;
-        page.execute(params)
-            .await
-            .map_err(|err| format!("mouse: {err}"))?;
+async fn click(page: &Cdp, x: f64, y: f64) -> Result<(), String> {
+    page.call(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": x, "y": y }),
+    )
+    .await?;
+    for kind in ["mousePressed", "mouseReleased"] {
+        page.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
+        )
+        .await?;
     }
-    page.evaluate("window.__tsClickAt = Date.now()")
-        .await
-        .map_err(|err| format!("mark click: {err}"))?;
     Ok(())
 }
 
@@ -591,7 +584,7 @@ fn profile_dir(id: usize) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_pattern, same_document, turnstile_html};
+    use super::{host_pattern, parse_title, same_document, turnstile_html, Phase};
 
     #[test]
     fn turnstile_options_are_json_escaped() {
@@ -625,5 +618,18 @@ mod tests {
             "*example.com*"
         );
         assert_eq!(host_pattern("not a url"), "*");
+    }
+
+    #[test]
+    fn title_carries_phase_and_token() {
+        assert_eq!(parse_title("ts:loading"), Phase::Loading);
+        assert_eq!(parse_title("ts:interactive"), Phase::Interactive);
+        assert_eq!(parse_title("ts:error"), Phase::Error);
+        assert_eq!(
+            parse_title("ts:token:XXXX.DUMMY.TOKEN.XXXX"),
+            Phase::Token("XXXX.DUMMY.TOKEN.XXXX".into())
+        );
+        assert_eq!(parse_title("ts:token:"), Phase::Loading);
+        assert_eq!(parse_title("https://example.com/"), Phase::Loading);
     }
 }

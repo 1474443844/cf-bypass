@@ -3,6 +3,7 @@ mod cache_tests;
 
 mod bridge;
 mod cache;
+mod cdp;
 mod cert;
 mod solve;
 mod task;
