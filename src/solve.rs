@@ -557,17 +557,17 @@ async fn poll_token(
 }
 
 async fn click(page: &Cdp, x: f64, y: f64) -> Result<(), String> {
-    page.call(
-        "Input.dispatchMouseEvent",
-        json!({ "type": "mouseMoved", "x": x, "y": y }),
-    )
-    .await?;
-    for kind in ["mousePressed", "mouseReleased"] {
+    for (kind, pause) in [
+        ("mouseMoved", 120),
+        ("mousePressed", 80),
+        ("mouseReleased", 0),
+    ] {
         page.call(
             "Input.dispatchMouseEvent",
             json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
         )
         .await?;
+        tokio::time::sleep(Duration::from_millis(pause)).await;
     }
     Ok(())
 }
