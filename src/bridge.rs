@@ -7,7 +7,8 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+use wreq_util::{Emulation, Platform, Profile};
 
 use crate::cache::{cache_key, cache_ttl, AssetCache, CachedResponse};
 use crate::cert;
@@ -24,7 +25,7 @@ pub struct Bridge {
 #[derive(Clone)]
 struct AppState {
     cache: Arc<AssetCache>,
-    client: reqwest::Client,
+    client: wreq::Client,
 }
 
 impl Bridge {
@@ -40,9 +41,17 @@ impl Bridge {
             .map_err(|err| format!("bridge addr: {err}"))?
             .port();
         drop(listener);
-        let client = reqwest::Client::builder()
+        let emulation = Emulation::builder()
+            .profile(Profile::Chrome149)
+            .platform(Platform::Linux)
+            // 请求头必须完全来自发起页面的 Chrome；模板自带的是导航 document 头，
+            // 直接套用到脚本/XHR 会产生 sec-fetch-* 不一致。
+            .headers(false)
+            .build();
+        let client = wreq::Client::builder()
+            .emulation(emulation)
             .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(wreq::redirect::Policy::none())
             .build()
             .map_err(|err| format!("bridge client: {err}"))?;
         let app = Router::new()
@@ -87,7 +96,8 @@ async fn forward(State(state): State<AppState>, req: Request<Body>) -> Response 
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str())
-        .unwrap_or("/");
+        .unwrap_or("/")
+        .to_string();
     let upstream_url = format!("https://{UPSTREAM_HOST}{path}");
     let key = cache_key(method.as_str(), &upstream_url);
 
@@ -103,27 +113,33 @@ async fn forward(State(state): State<AppState>, req: Request<Body>) -> Response 
         Err(err) => return (StatusCode::BAD_GATEWAY, format!("read body: {err}")).into_response(),
     };
 
-    let mut outbound = state.client.request(to_reqwest(&method), &upstream_url);
+    let mut outbound = state.client.request(to_wreq(&method), &upstream_url);
+    let mut orig_headers = wreq::header::OrigHeaderMap::new();
     for (name, value) in &headers {
-        let name = name.as_str();
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("connection")
+        if name.as_str().eq_ignore_ascii_case("host")
+            || name.as_str().eq_ignore_ascii_case("content-length")
+            || hop_by_hop(name.as_str())
         {
             continue;
         }
         if let Ok(value) = value.to_str() {
+            orig_headers.insert(name);
             outbound = outbound.header(name, value);
         }
     }
-    outbound = outbound.header("host", UPSTREAM_HOST);
+    outbound = outbound
+        .orig_headers(orig_headers)
+        .header("host", UPSTREAM_HOST);
     if !body.is_empty() {
         outbound = outbound.body(body);
     }
 
     let upstream = match outbound.send().await {
         Ok(response) => response,
-        Err(err) => return (StatusCode::BAD_GATEWAY, format!("upstream: {err}")).into_response(),
+        Err(err) => {
+            eprintln!("[bridge] {method} {path} upstream error: {err}");
+            return (StatusCode::BAD_GATEWAY, format!("upstream: {err}")).into_response();
+        }
     };
     let status = upstream.status();
     let stored: Vec<(String, String)> = upstream
@@ -167,9 +183,9 @@ async fn forward(State(state): State<AppState>, req: Request<Body>) -> Response 
 fn replay(hit: &CachedResponse) -> Response {
     let mut response = Response::builder().status(hit.status);
     for (name, value) in &hit.headers {
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("connection")
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("alt-svc")
+            || hop_by_hop(name)
         {
             continue;
         }
@@ -180,6 +196,22 @@ fn replay(hit: &CachedResponse) -> Response {
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
-fn to_reqwest(method: &axum::http::Method) -> reqwest::Method {
-    reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET)
+fn hop_by_hop(name: &str) -> bool {
+    [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ]
+    .iter()
+    .any(|hop| name.eq_ignore_ascii_case(hop))
+}
+
+fn to_wreq(method: &axum::http::Method) -> wreq::Method {
+    wreq::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(wreq::Method::GET)
 }

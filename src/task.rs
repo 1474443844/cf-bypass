@@ -17,6 +17,8 @@ pub struct Task {
     pub id: String,
     pub url: String,
     pub sitekey: String,
+    pub action: Option<String>,
+    pub cdata: Option<String>,
 }
 
 struct Record {

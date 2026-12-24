@@ -8,7 +8,6 @@ axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chromiumoxide = { version = "0.8", features = ["tokio-runtime"], default-features = false }
 futures = "0.3"
 base64 = "0.22"
 rcgen = "0.13"
@@ -16,13 +15,15 @@ time = "0.3"
 x509-parser = "0.16"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+wreq = { version = "0.16.5", features = ["prefix-symbols"] }
+wreq-util = "0.2.1"
 httpdate = "1"
 libc = "0.2"
 sha2 = "0.10"
 hex = "0.4"
 rand = "0.8"
 url = "2"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
 
 [profile.release]
 lto = "fat"           # 性能提升 10-20%，体积最小

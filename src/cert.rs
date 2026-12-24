@@ -3,8 +3,8 @@ use time::Duration;
 use time::OffsetDateTime;
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-    SanType,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
 };
 
 pub struct Issued {
@@ -23,7 +23,8 @@ pub fn issue() -> Result<Issued, String> {
         .checked_add(Duration::days(365))
         .ok_or("cert not_after")?;
 
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).map_err(|err| err.to_string())?;
+    let mut ca_params =
+        CertificateParams::new(Vec::<String>::new()).map_err(|err| err.to_string())?;
     ca_params
         .distinguished_name
         .push(DnType::CommonName, "captcha-local-ca");
@@ -32,7 +33,9 @@ pub fn issue() -> Result<Issued, String> {
     ca_params.not_before = not_before;
     ca_params.not_after = not_after;
     let ca_key = KeyPair::generate().map_err(|err| err.to_string())?;
-    let ca_cert = ca_params.self_signed(&ca_key).map_err(|err| err.to_string())?;
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .map_err(|err| err.to_string())?;
 
     let mut leaf_params = CertificateParams::new(vec!["challenges.cloudflare.com".into()])
         .map_err(|err| err.to_string())?;

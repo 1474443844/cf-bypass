@@ -27,7 +27,10 @@ fn caches_only_declared_public_assets() {
 #[test]
 fn replay_survives_until_ttl() {
     let cache = AssetCache::new();
-    let key = cache_key("GET", "https://challenges.cloudflare.com/turnstile/v0/api.js");
+    let key = cache_key(
+        "GET",
+        "https://challenges.cloudflare.com/turnstile/v0/api.js",
+    );
     cache.insert(
         key.clone(),
         CachedResponse {
