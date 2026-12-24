@@ -7,7 +7,6 @@ use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::browser::{
     Bounds, GetWindowForTargetParams, SetWindowBoundsParams, WindowState,
 };
-use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 use chromiumoxide::cdp::browser_protocol::fetch::{
     ContinueRequestParams, EnableParams, EventRequestPaused, FulfillRequestParams, HeaderEntry,
     RequestPattern, RequestStage,
@@ -23,7 +22,6 @@ use futures::StreamExt;
 use serde::Deserialize;
 use tokio::sync::{mpsc, Mutex};
 
-use crate::bridge::resolver_rule;
 use crate::task::{Task, TaskStore};
 
 const WORKERS: usize = 2;
@@ -34,8 +32,8 @@ const POLL: Duration = Duration::from_millis(250);
 const MIN_WIDTH: f64 = 200.0;
 const MIN_HEIGHT: f64 = 40.0;
 const CLICK_WAIT: Duration = Duration::from_secs(8);
-const WIN_W: u32 = 480;
-const WIN_H: u32 = 320;
+const WIN_W: u32 = 1280;
+const WIN_H: u32 = 800;
 
 const TURNSTILE_HTML: &str = r##"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -46,7 +44,7 @@ const TURNSTILE_HTML: &str = r##"<!DOCTYPE html>
     <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onTurnstileLoad" async defer></script>
 </head>
 <body>
-    <form id="myForm"><div id="box"></div></form>
+    <form id="myForm"><div id="box" style="width:300px;height:65px"></div></form>
     <script>
         window.__ts = { phase: "loading", token: "", x: 0, y: 0, width: 0, height: 0, clickedAt: 0 };
         function measure() {
@@ -60,7 +58,7 @@ const TURNSTILE_HTML: &str = r##"<!DOCTYPE html>
         }
         window.onTurnstileLoad = function () {
             turnstile.render("#box", {
-                sitekey: "{sitekey}",
+                {options}
                 callback: function (token) {
                     window.__ts.phase = "token";
                     window.__ts.token = token || "";
@@ -143,7 +141,15 @@ fn display() -> Result<Display, String> {
     let number = 20u16 + (std::process::id() % 80) as u16;
     let name = format!(":{number}");
     let child = std::process::Command::new(&xvfb)
-        .args([&name, "-screen", "0", "1280x1024x24", "-nolisten", "tcp", "-ac"])
+        .args([
+            &name,
+            "-screen",
+            "0",
+            "1280x1024x24",
+            "-nolisten",
+            "tcp",
+            "-ac",
+        ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -184,12 +190,7 @@ fn which_xvfb() -> Result<PathBuf, String> {
     Err("no X display and Xvfb is not installed".into())
 }
 
-pub async fn spawn_workers(
-    mut tasks: mpsc::Receiver<Arc<Task>>,
-    store: TaskStore,
-    bridge_port: u16,
-    spki: String,
-) -> Workers {
+pub async fn spawn_workers(mut tasks: mpsc::Receiver<Arc<Task>>, store: TaskStore) -> Workers {
     let display = match display() {
         Ok(display) => display,
         Err(err) => {
@@ -201,7 +202,7 @@ pub async fn spawn_workers(
     let mut pids = Vec::with_capacity(WORKERS);
     for id in 1..=WORKERS {
         let (tx, rx) = mpsc::channel(8);
-        match launch(id, bridge_port, &spki, &display.name).await {
+        match launch(id, &display.name).await {
             Ok((browser, pid)) => {
                 txs.push(tx);
                 pids.push(pid);
@@ -229,18 +230,12 @@ pub async fn spawn_workers(
     }
 }
 
-async fn launch(
-    id: usize,
-    bridge_port: u16,
-    spki: &str,
-    display: &str,
-) -> Result<(Browser, u32), String> {
+async fn launch(id: usize, display: &str) -> Result<(Browser, u32), String> {
     let profile = profile_dir(id)?;
     std::fs::create_dir_all(&profile).map_err(|err| format!("profile dir: {err}"))?;
-    let (mut browser, mut handler) =
-        Browser::launch(browser_config(&profile, bridge_port, spki, display)?)
-            .await
-            .map_err(|err| format!("launch chrome: {err}"))?;
+    let (mut browser, mut handler) = Browser::launch(browser_config(&profile, display)?)
+        .await
+        .map_err(|err| format!("launch chrome: {err}"))?;
     let pid = browser
         .get_mut_child()
         .and_then(|child| child.inner.id())
@@ -269,7 +264,7 @@ async fn run_tasks(
         eprintln!("[worker {id}] task {} url={}", task.id, task.url);
         let result = {
             let browser = browser.lock().await;
-            tokio::time::timeout(TASK_TIMEOUT, solve(&browser, &task.url, &task.sitekey)).await
+            tokio::time::timeout(TASK_TIMEOUT, solve(&browser, &task)).await
         };
         match result {
             Ok(Ok(token)) => {
@@ -288,33 +283,37 @@ async fn run_tasks(
     }
 }
 
-fn browser_config(
-    profile: &PathBuf,
-    bridge_port: u16,
-    spki: &str,
-    display: &str,
-) -> Result<BrowserConfig, String> {
+fn browser_config(profile: &PathBuf, display: &str) -> Result<BrowserConfig, String> {
     BrowserConfig::builder()
         .with_head()
         .no_sandbox()
         .window_size(WIN_W, WIN_H)
-        .disable_cache()
+        .viewport(None)
         .respect_https_errors()
+        // chromiumoxide 控制的页面里 navigator.webdriver 会变成 true。
+        .hide()
         .user_data_dir(profile)
         .env("DISPLAY", display)
-        .arg("--ozone-platform=x11")
-        .arg("--disable-blink-features=AutomationControlled")
-        .arg("--mute-audio")
-        .arg("--disable-notifications")
+        // chromiumoxide 的默认参数带 `--enable-automation`，这里改成显式的最小参数集。
+        .disable_default_args()
+        .arg("--allow-pre-commit-input")
+        .arg("--disable-background-networking")
+        .arg("--disable-background-timer-throttling")
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg("--disable-breakpad")
+        .arg("--disable-dev-shm-usage")
+        .arg("--disable-hang-monitor")
+        .arg("--disable-popup-blocking")
+        .arg("--disable-prompt-on-repost")
+        .arg("--disable-renderer-backgrounding")
         .arg("--disable-sync")
-        .arg("--disable-component-update")
-        .arg("--disable-domain-reliability")
-        .arg("--renderer-process-limit=1")
-        .arg("--disable-background-timer-throttling=false")
-        .arg("--disable-renderer-backgrounding=false")
-        .arg("--disable-features=Translate,BlinkGenPropertyTrees,CalculateNativeWinOcclusion,BackForwardCache,HeavyAdIntervention,AudioServiceOutOfProcess")
-        .arg(format!("--host-resolver-rules={}", resolver_rule(bridge_port)))
-        .arg(format!("--ignore-certificate-errors-spki-list={spki}"))
+        .arg("--force-color-profile=srgb")
+        .arg("--metrics-recording-only")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--password-store=basic")
+        .arg("--use-mock-keychain")
+        .arg("--ozone-platform=x11")
         .build()
         .map_err(|err| format!("browser config: {err}"))
 }
@@ -338,14 +337,65 @@ async fn shrink(browser: &Browser) -> Result<(), String> {
     Ok(())
 }
 
-async fn solve(browser: &Browser, target_url: &str, sitekey: &str) -> Result<String, String> {
+fn turnstile_html(sitekey: &str, action: Option<&str>, cdata: Option<&str>) -> String {
+    let mut options = format!("sitekey: {},", js_string(sitekey));
+    if let Some(action) = action.filter(|value| !value.is_empty()) {
+        options.push_str(&format!("\n                action: {},", js_string(action)));
+    }
+    if let Some(cdata) = cdata.filter(|value| !value.is_empty()) {
+        options.push_str(&format!("\n                cData: {},", js_string(cdata)));
+    }
+    TURNSTILE_HTML.replace("{options}", &options)
+}
+
+fn js_string(value: &str) -> String {
+    serde_json::to_string(value)
+        .expect("serializing a string cannot fail")
+        .replace('<', "\\u003c")
+}
+
+fn clean_state_enabled() -> bool {
+    std::env::var("CAPTCHA_CLEAN_STATE")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn host_pattern(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return "*".to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty() {
+        "*".to_string()
+    } else {
+        format!("*{host}*")
+    }
+}
+
+fn normalize_route_url(raw: &str) -> &str {
+    raw.split('#')
+        .next()
+        .unwrap_or(raw)
+        .split('?')
+        .next()
+        .unwrap_or(raw)
+        .trim_end_matches('/')
+}
+
+fn same_document(target: &str, request: &str) -> bool {
+    normalize_route_url(target) == normalize_route_url(request)
+}
+
+async fn solve(browser: &Browser, task: &Task) -> Result<String, String> {
     let page = browser
         .new_page("about:blank")
         .await
         .map_err(|err| format!("new page: {err}"))?;
-    let html = TURNSTILE_HTML.replace("{sitekey}", sitekey);
+    let html = turnstile_html(&task.sitekey, task.action.as_deref(), task.cdata.as_deref());
     let page_for_intercept = page.clone();
-    let target = target_url.to_string();
+    let target = task.url.clone();
     let mut paused = page
         .event_listener::<EventRequestPaused>()
         .await
@@ -356,40 +406,30 @@ async fn solve(browser: &Browser, target_url: &str, sitekey: &str) -> Result<Str
         }
     });
 
-    page.execute(ClearBrowserCookiesParams::default())
-        .await
-        .map_err(|err| format!("clear cookies: {err}"))?;
-    page.execute(ClearBrowserCacheParams::default())
-        .await
-        .map_err(|err| format!("clear cache: {err}"))?;
+    if clean_state_enabled() {
+        page.execute(ClearBrowserCookiesParams::default())
+            .await
+            .map_err(|err| format!("clear cookies: {err}"))?;
+        page.execute(ClearBrowserCacheParams::default())
+            .await
+            .map_err(|err| format!("clear cache: {err}"))?;
+    }
     let pattern = RequestPattern::builder()
-        .url_pattern(target_url)
+        .url_pattern(host_pattern(&task.url))
         .resource_type(ResourceType::Document)
         .request_stage(RequestStage::Request)
         .build();
     page.execute(EnableParams::builder().pattern(pattern).build())
         .await
         .map_err(|err| format!("intercept: {err}"))?;
-    page.execute(
-        SetDeviceMetricsOverrideParams::builder()
-            .width(WIN_W as i64)
-            .height(WIN_H as i64)
-            .device_scale_factor(1.0)
-            .mobile(false)
-            .build()
-            .map_err(|err| format!("viewport: {err}"))?,
-    )
-    .await
-    .map_err(|err| format!("viewport: {err}"))?;
 
     let navigated = page
-        .execute(chromiumoxide::cdp::browser_protocol::page::NavigateParams::new(target_url))
+        .execute(chromiumoxide::cdp::browser_protocol::page::NavigateParams::new(task.url.clone()))
         .await
         .map_err(|err| format!("navigate: {err}"))?;
     if let Some(err) = navigated.error_text.as_deref() {
         return Err(format!("navigate: {err}"));
     }
-
 
     let token = poll_token(&page).await;
     intercept.abort();
@@ -403,15 +443,14 @@ async fn fulfill(
     target: &str,
     html: &str,
 ) -> Result<(), String> {
-    if event.resource_type == ResourceType::Document && event.request.url == target {
+    if event.resource_type == ResourceType::Document && same_document(target, &event.request.url) {
         let body = base64::engine::general_purpose::STANDARD.encode(html);
         let params = FulfillRequestParams::builder()
             .request_id(event.request_id.clone())
             .response_code(200)
             .response_header(HeaderEntry::new("content-type", "text/html; charset=utf-8"))
             .body(body)
-            .build()
-            .map_err(|err| err)?;
+            .build()?;
         page.execute(params)
             .await
             .map_err(|err| format!("fulfill: {err}"))?;
@@ -437,16 +476,18 @@ async fn poll_token(page: &Page) -> Result<String, String> {
             .map_err(|err| format!("probe: {err}"))?
             .into_value()
             .map_err(|err| format!("probe json: {err}"))?;
-        if snap.token.len() >= 80 || snap.phase == "token" && snap.token.len() >= 80 {
-            eprintln!("[turnstile] ok prefix {}", &snap.token[..20]);
+        if snap.phase == "token" && !snap.token.is_empty() {
+            eprintln!(
+                "[turnstile] ok prefix {}",
+                &snap.token[..snap.token.len().min(20)]
+            );
             return Ok(snap.token);
         }
 
         // Managed challenges call `callback` on their own. `before-interactive-callback`
         // is the only signal that a checkbox is waiting, so the click never lands on the spinner.
-        let ready = snap.phase == "interactive"
-            && snap.width >= MIN_WIDTH
-            && snap.height >= MIN_HEIGHT;
+        let ready =
+            snap.phase == "interactive" && snap.width >= MIN_WIDTH && snap.height >= MIN_HEIGHT;
         if ready && !clicked && attempts < MAX_ATTEMPTS {
             attempts += 1;
             let x = snap.x + 30.0;
@@ -520,4 +561,43 @@ fn profile_dir(id: usize) -> Result<PathBuf, String> {
     Ok(PathBuf::from(home)
         .join(".cache/captcha-chrome")
         .join(format!("worker-{id}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{host_pattern, same_document, turnstile_html};
+
+    #[test]
+    fn turnstile_options_are_json_escaped() {
+        let html = turnstile_html(
+            "key\"</script>",
+            Some("login\"</script>"),
+            Some("data\"</script>"),
+        );
+        assert!(html.contains("\\u003c/script>"));
+        assert!(!html.contains("key\"</script>"));
+        assert!(html.contains("action:"));
+        assert!(html.contains("cData:"));
+    }
+
+    #[test]
+    fn document_matching_ignores_query_fragment_and_trailing_slash() {
+        assert!(same_document(
+            "https://example.com/login/?next=%2F#frag",
+            "https://example.com/login"
+        ));
+        assert!(!same_document(
+            "https://example.com/login",
+            "https://example.com/other"
+        ));
+    }
+
+    #[test]
+    fn host_pattern_scopes_interception_to_target_host() {
+        assert_eq!(
+            host_pattern("https://example.com/login?x=1"),
+            "*example.com*"
+        );
+        assert_eq!(host_pattern("not a url"), "*");
+    }
 }

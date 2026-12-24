@@ -1,9 +1,3 @@
-#[cfg(test)]
-mod cache_tests;
-
-mod bridge;
-mod cache;
-mod cert;
 mod solve;
 mod task;
 
@@ -20,7 +14,6 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::cache::AssetCache;
 use crate::task::{Task, TaskStore};
 
 const QUEUE: usize = 100;
@@ -36,24 +29,17 @@ struct App {
 struct SolveRequest {
     url: String,
     sitekey: String,
+    action: Option<String>,
+    #[serde(alias = "cData")]
+    cdata: Option<String>,
 }
 
 #[tokio::main]
 async fn main() {
     let port = listen_port();
-    let cache = Arc::new(AssetCache::new());
-    let bridge = match bridge::Bridge::start(Arc::clone(&cache)).await {
-        Ok(bridge) => bridge,
-        Err(err) => {
-            eprintln!("bridge: {err}");
-            std::process::exit(1);
-        }
-    };
-    eprintln!("asset bridge on 127.0.0.1:{}", bridge.port);
-
     let (tx, rx) = mpsc::channel(QUEUE);
     let store = TaskStore::default();
-    let mut workers = solve::spawn_workers(rx, store.clone(), bridge.port, bridge.spki_sha256).await;
+    let mut workers = solve::spawn_workers(rx, store.clone()).await;
 
     let cleanup = store.clone();
     tokio::spawn(async move {
@@ -90,19 +76,24 @@ async fn main() {
 
 fn listen_port() -> u16 {
     let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--port" {
+    if let Some(arg) = args.next() {
+        let port = if arg == "--port" {
             let Some(value) = args.next() else {
                 eprintln!("--port needs a number");
                 std::process::exit(2);
             };
-            return parse_port(&value);
+            parse_port(&value)
+        } else if let Some(value) = arg.strip_prefix("--port=") {
+            parse_port(value)
+        } else {
+            eprintln!("unknown argument: {arg}");
+            std::process::exit(2);
+        };
+        if let Some(extra) = args.next() {
+            eprintln!("unknown argument: {extra}");
+            std::process::exit(2);
         }
-        if let Some(value) = arg.strip_prefix("--port=") {
-            return parse_port(value);
-        }
-        eprintln!("unknown argument: {arg}");
-        std::process::exit(2);
+        return port;
     }
     if let Ok(value) = std::env::var("CAPTCHA_PORT") {
         if !value.is_empty() {
@@ -122,10 +113,7 @@ fn parse_port(value: &str) -> u16 {
     }
 }
 
-async fn handle_solve(
-    State(app): State<App>,
-    Json(req): Json<SolveRequest>,
-) -> impl IntoResponse {
+async fn handle_solve(State(app): State<App>, Json(req): Json<SolveRequest>) -> impl IntoResponse {
     if req.url.is_empty() || req.sitekey.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -136,6 +124,8 @@ async fn handle_solve(
         id: new_id(),
         url: req.url,
         sitekey: req.sitekey,
+        action: req.action,
+        cdata: req.cdata,
     });
     app.store.insert(&task);
     match app.queue.try_send(task.clone()) {
@@ -168,4 +158,21 @@ fn new_id() -> String {
     let mut bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SolveRequest;
+
+    #[test]
+    fn solve_request_accepts_cdata_spellings() {
+        let lower: SolveRequest =
+            serde_json::from_str(r#"{"url":"https://example.com","sitekey":"key","cdata":"a"}"#)
+                .unwrap();
+        let camel: SolveRequest =
+            serde_json::from_str(r#"{"url":"https://example.com","sitekey":"key","cData":"a"}"#)
+                .unwrap();
+        assert_eq!(lower.cdata.as_deref(), Some("a"));
+        assert_eq!(camel.cdata.as_deref(), Some("a"));
+    }
 }
