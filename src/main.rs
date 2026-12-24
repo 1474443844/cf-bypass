@@ -1,3 +1,9 @@
+#[cfg(test)]
+mod cache_tests;
+
+mod bridge;
+mod cache;
+mod cert;
 mod solve;
 mod task;
 
@@ -14,6 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::cache::AssetCache;
 use crate::task::{Task, TaskStore};
 
 const QUEUE: usize = 100;
@@ -37,9 +44,20 @@ struct SolveRequest {
 #[tokio::main]
 async fn main() {
     let port = listen_port();
+    let cache = Arc::new(AssetCache::new());
+    let bridge = match bridge::Bridge::start(Arc::clone(&cache)).await {
+        Ok(bridge) => bridge,
+        Err(err) => {
+            eprintln!("bridge: {err}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("asset bridge on 127.0.0.1:{}", bridge.port);
+
     let (tx, rx) = mpsc::channel(QUEUE);
     let store = TaskStore::default();
-    let mut workers = solve::spawn_workers(rx, store.clone()).await;
+    let mut workers =
+        solve::spawn_workers(rx, store.clone(), bridge.port, bridge.spki_sha256).await;
 
     let cleanup = store.clone();
     tokio::spawn(async move {

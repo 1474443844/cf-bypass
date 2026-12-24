@@ -22,6 +22,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use tokio::sync::{mpsc, Mutex};
 
+use crate::bridge::resolver_rule;
 use crate::task::{Task, TaskStore};
 
 const WORKERS: usize = 2;
@@ -190,7 +191,12 @@ fn which_xvfb() -> Result<PathBuf, String> {
     Err("no X display and Xvfb is not installed".into())
 }
 
-pub async fn spawn_workers(mut tasks: mpsc::Receiver<Arc<Task>>, store: TaskStore) -> Workers {
+pub async fn spawn_workers(
+    mut tasks: mpsc::Receiver<Arc<Task>>,
+    store: TaskStore,
+    bridge_port: u16,
+    spki: String,
+) -> Workers {
     let display = match display() {
         Ok(display) => display,
         Err(err) => {
@@ -202,7 +208,7 @@ pub async fn spawn_workers(mut tasks: mpsc::Receiver<Arc<Task>>, store: TaskStor
     let mut pids = Vec::with_capacity(WORKERS);
     for id in 1..=WORKERS {
         let (tx, rx) = mpsc::channel(8);
-        match launch(id, &display.name).await {
+        match launch(id, bridge_port, &spki, &display.name).await {
             Ok((browser, pid)) => {
                 txs.push(tx);
                 pids.push(pid);
@@ -230,12 +236,18 @@ pub async fn spawn_workers(mut tasks: mpsc::Receiver<Arc<Task>>, store: TaskStor
     }
 }
 
-async fn launch(id: usize, display: &str) -> Result<(Browser, u32), String> {
+async fn launch(
+    id: usize,
+    bridge_port: u16,
+    spki: &str,
+    display: &str,
+) -> Result<(Browser, u32), String> {
     let profile = profile_dir(id)?;
     std::fs::create_dir_all(&profile).map_err(|err| format!("profile dir: {err}"))?;
-    let (mut browser, mut handler) = Browser::launch(browser_config(&profile, display)?)
-        .await
-        .map_err(|err| format!("launch chrome: {err}"))?;
+    let (mut browser, mut handler) =
+        Browser::launch(browser_config(&profile, bridge_port, spki, display)?)
+            .await
+            .map_err(|err| format!("launch chrome: {err}"))?;
     let pid = browser
         .get_mut_child()
         .and_then(|child| child.inner.id())
@@ -283,7 +295,12 @@ async fn run_tasks(
     }
 }
 
-fn browser_config(profile: &PathBuf, display: &str) -> Result<BrowserConfig, String> {
+fn browser_config(
+    profile: &PathBuf,
+    bridge_port: u16,
+    spki: &str,
+    display: &str,
+) -> Result<BrowserConfig, String> {
     BrowserConfig::builder()
         .with_head()
         .no_sandbox()
@@ -314,6 +331,13 @@ fn browser_config(profile: &PathBuf, display: &str) -> Result<BrowserConfig, Str
         .arg("--password-store=basic")
         .arg("--use-mock-keychain")
         .arg("--ozone-platform=x11")
+        .arg(format!(
+            "--host-resolver-rules={}",
+            resolver_rule(bridge_port)
+        ))
+        .arg(format!("--ignore-certificate-errors-spki-list={spki}"))
+        // 公共源页面访问解析到 127.0.0.1 的挑战域名时，Chrome 142+ 的 LNA 权限门会挂起请求。
+        .arg("--disable-features=LocalNetworkAccessChecks")
         .build()
         .map_err(|err| format!("browser config: {err}"))
 }
@@ -402,7 +426,9 @@ async fn solve(browser: &Browser, task: &Task) -> Result<String, String> {
         .map_err(|err| format!("listen fetch: {err}"))?;
     let intercept = tokio::spawn(async move {
         while let Some(event) = paused.next().await {
-            let _ = fulfill(&page_for_intercept, &event, &target, &html).await;
+            if let Err(err) = fulfill(&page_for_intercept, &event, &target, &html).await {
+                eprintln!("[intercept] error: {err}");
+            }
         }
     });
 
